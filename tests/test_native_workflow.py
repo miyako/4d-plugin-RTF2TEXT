@@ -1,5 +1,6 @@
 """Run real workflow Bash behind closed-PATH native/credential stubs."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -114,7 +115,7 @@ class NativeWorkflowTests(Fixture):
             path.write_text(STUB.replace("PYTHON", sys.executable))
             path.chmod(0o755)
         # No developer/credential tools or shell profiles are inherited.
-        for tool in ("bash", "grep", "head", "sed"):
+        for tool in ("bash", "grep", "head", "sed", "mkdir", "cp", "shasum"):
             (self.bin / tool).symlink_to(shutil.which(tool))
         version = source.read(ROOT)
         self.env = {
@@ -124,7 +125,13 @@ class NativeWorkflowTests(Fixture):
             "MACOS_DEPLOYMENT_TARGET": "11.0", "VERSION": version,
             "KEYCHAIN_PATH": str(self.checkout / "offline.keychain"),
             "BUNDLE_PATH": str(native.BUNDLE), "GITHUB_ENV": str(self.checkout / "github-env"),
-            "GITHUB_SHA": "a" * 40, "GH_TOKEN": "offline-only",
+            "GITHUB_SHA": "a" * 40,
+            # verify-signed-windows outputs and the signer's artifact (RUNNER_TEMP is the checkout here)
+            "SIGNED_FILES": "\n".join(native.WINDOWS_NAMES),
+            "SIGNED_MANIFEST": "\n".join(
+                hashlib.sha256(b"fresh-windows" if name.endswith(".4DX") else b"signed-preserved").hexdigest()
+                + "  winbuild/" + name for name in native.WINDOWS_NAMES),
+            "SIGNED_ORIGINALS": str(self.checkout / "signed-windows/original"), "GH_TOKEN": "offline-only",
             "GITHUB_REPOSITORY": "miyako/4d-plugin-RTF2TEXT",
             "PYTHONDONTWRITEBYTECODE": "1", "POWERSHELL_TELEMETRY_OPTOUT": "1",
             "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
@@ -139,6 +146,14 @@ class NativeWorkflowTests(Fixture):
         for relative in ("manifest.json", "constants.xlf"):
             (self.checkout / relative).write_bytes(original(relative))
         self.jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+        for name in native.WINDOWS_NAMES:
+            signed = self.checkout / "signed-windows/signed" / name
+            signed.parent.mkdir(parents=True, exist_ok=True)
+            signed.write_bytes(b"fresh-windows" if name.endswith(".4DX") else b"signed-preserved")
+            if name.endswith(".dll"):
+                unsigned = self.checkout / "signed-windows/original" / name
+                unsigned.parent.mkdir(parents=True, exist_ok=True)
+                unsigned.write_bytes(b"preserved")
         self.contents = self.checkout / CONTENTS
         self.protected = {}
         for relative in ("MacOS/runtime.dylib", "QuickLook/Thumbnail.png",
@@ -156,7 +171,7 @@ class NativeWorkflowTests(Fixture):
                 destination = self.contents / "Windows64" / name
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(b"preserved")
-                self.protected[destination] = b"preserved"
+                self.protected[destination] = b"signed-preserved"
         for relative in native.FILES:
             path = self.checkout / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -389,11 +404,16 @@ elif tool not in ("codesign", "xattr"):
                                      for call in self.calls()))
 
 
+SIGNER = ("miyako/4d-windows-signing/.github/workflows/sign-windows.yml"
+          "@64b109de5473650452815bffe045dc2006abfaf4")
+
+
 class NativeWorkflowContractTests(unittest.TestCase):
     def test_both_manual_workflows_have_exact_inputs_immutable_checkouts_and_no_linkage(self):
         workflows = {
             path.name: yaml.load(path.read_text(), Loader=yaml.BaseLoader)
             for path in WORKFLOW.parent.glob("*.yml")
+            if path.name != "windows-signing-subject-probe.yml"
         }
         self.assertEqual(set(workflows), {"release.yml", "bump-version.yml"})
         build, bump = workflows["release.yml"], workflows["bump-version.yml"]
@@ -412,7 +432,9 @@ class NativeWorkflowContractTests(unittest.TestCase):
         self.assertNotEqual(bump["concurrency"]["group"], build["concurrency"]["group"])
         self.assertEqual(bump["concurrency"]["cancel-in-progress"], "false")
         for workflow in workflows.values():
-            for job in workflow["jobs"].values():
+            for name, job in workflow["jobs"].items():
+                if name in ("sign-windows", "verify-signed-windows"):
+                    continue
                 self.assertNotIn("if", job)
                 checkouts = [step for step in job["steps"]
                              if step.get("uses", "").startswith("actions/checkout@")]
@@ -426,9 +448,14 @@ class NativeWorkflowContractTests(unittest.TestCase):
             'python3 .github/scripts/bump.py "$MODE" --sha "$EVENT_SHA" --ref "$EVENT_REF"'
         ])
         for workflow in workflows.values():
-            for job in workflow["jobs"].values():
+            for name, job in workflow["jobs"].items():
+                if name in ("sign-windows", "verify-signed-windows"):
+                    continue  # reusable signer call and its evidence check (expects workflow_dispatch)
                 for step in job["steps"]:
                     self.assertNotIn("workflow run", step.get("run", ""))
+                    if step.get("name") == "Require manual dispatch on main":
+                        self.assertIn('"$GITHUB_EVENT_NAME" != "workflow_dispatch"', step["run"])
+                        continue
                     self.assertNotIn("repository_dispatch", str(step))
                     self.assertNotIn("workflow_dispatch", str(step))
 
@@ -442,10 +469,13 @@ class NativeWorkflowContractTests(unittest.TestCase):
         self.assertEqual(workflow["env"]["BASE_DIR"], "RTF2TEXT.4dbase")
         self.assertEqual(workflow["env"]["MACOS_DEPLOYMENT_TARGET"], "11.0")
         before = yaml.load(original(".github/workflows/release.yml"), Loader=yaml.BaseLoader)
-        self.assertEqual(list(workflow["jobs"]), list(before["jobs"]))
-        for name, job in workflow["jobs"].items():
+        signing = ["sign-windows", "verify-signed-windows"]
+        self.assertEqual(list(workflow["jobs"]), [*list(before["jobs"])[:-1], *signing, "build-macos"])
+        self.assertEqual(workflow["jobs"]["sign-windows"]["uses"], SIGNER)
+        for name, job in ((k, v) for k, v in workflow["jobs"].items() if k not in signing):
             self.assertEqual(job["runs-on"], before["jobs"][name]["runs-on"])
-            self.assertEqual(job.get("needs"), before["jobs"][name].get("needs"))
+            self.assertEqual(job.get("needs"), [*before["jobs"][name]["needs"], *signing]
+                             if name == "build-macos" else before["jobs"][name].get("needs"))
             self.assertNotIn("if", job)
             for step in job["steps"]:
                 self.assertNotIn("if", step)

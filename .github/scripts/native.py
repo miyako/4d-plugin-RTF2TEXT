@@ -1,6 +1,7 @@
 """Rebuild only proven native outputs; never discard packaged siblings."""
 
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
@@ -18,6 +19,8 @@ FILES = tuple(BUNDLE / relative for relative in (
 WINDOWS_NAMES = (f"{PRODUCT}.4DX", "rtfconv.dll", "cnstbl.dll", "mbctbl.dll", "sbctbl.dll")
 WINDOWS_BINARY = BUNDLE / f"Contents/Windows64/{PRODUCT}.4DX"
 DOWNLOADS = tuple(Path("winbuild") / name for name in WINDOWS_NAMES)
+# The committed runtime DLLs are replaced by their signed copies at release time.
+RUNTIME = tuple(BUNDLE / "Contents/Windows64" / name for name in WINDOWS_NAMES[1:])
 XCODE_DATA = Path("build/XCBuildData")
 DIRECTORIES = (
     Path("build") / (PRODUCT + ".build"),
@@ -28,7 +31,7 @@ DIRECTORIES = (
 
 
 def generated(path):
-    return (path in set(map(str, (*FILES, WINDOWS_BINARY, *DOWNLOADS)))
+    return (path in set(map(str, (*FILES, WINDOWS_BINARY, *DOWNLOADS, *RUNTIME)))
             or bool(re.fullmatch(
                 r"build/XCBuildData/(?:build\.db(?:-wal|-shm)?|"
                 r"[0-9a-f]{32}\.xcbuilddata/.+)", path))
@@ -88,10 +91,15 @@ def merge_windows():
     validate_paths((*DOWNLOADS, *destinations))
     for path in DOWNLOADS:
         require_file(path)
-    for source, destination in zip(DOWNLOADS[1:], destinations[1:]):
+    # The downloads are signed; the signer's unsigned originals must be exactly
+    # the committed dependencies they replace.
+    originals = Path(os.environ["SIGNED_ORIGINALS"])
+    for name, destination in zip(WINDOWS_NAMES[1:], destinations[1:]):
         require_file(destination)
-        if source.read_bytes() != destination.read_bytes():
-            raise ValueError(f"Runtime DLL differs from selected committed dependency: {source}")
+        original = originals / name
+        if original.is_symlink() or not original.is_file() \
+                or original.read_bytes() != destination.read_bytes():
+            raise ValueError(f"Runtime DLL differs from selected committed dependency: {name}")
     for source, destination in zip(DOWNLOADS, destinations):
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)

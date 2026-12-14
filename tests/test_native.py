@@ -1,5 +1,7 @@
 """Narrow macOS cleanup and final-only output retention."""
 
+import os
+from pathlib import Path
 import shutil
 from unittest import mock
 
@@ -83,15 +85,31 @@ class NativePreparationTests(Fixture):
         for path in paths:
             self.assertEqual((self.root / path).read_bytes(), b"preserve original bytes")
 
+    def signed_originals(self, data):
+        # The signer's unsigned originals, outside the checkout as in the workflow.
+        originals = Path(self.root).parent / (Path(self.root).name + "-signed-originals")
+        originals.mkdir(exist_ok=True)
+        self.addCleanup(shutil.rmtree, originals, True)
+        for name in native.WINDOWS_NAMES[1:]:
+            (originals / name).write_bytes(data)
+        os.environ["SIGNED_ORIGINALS"] = str(originals)
+        self.addCleanup(os.environ.pop, "SIGNED_ORIGINALS", None)
+        return originals
+
     def test_exact_windows_artifact_merge_and_final_revalidation(self):
         for path in native.DOWNLOADS:
-            self.write(path, b"fresh binary" if path.suffix == ".4DX" else b"runtime")
+            self.write(path, b"fresh binary" if path.suffix == ".4DX" else b"signed runtime")
         for name in native.WINDOWS_NAMES[1:]:
             self.write(native.BUNDLE / "Contents/Windows64" / name, b"runtime")
+        self.signed_originals(b"runtime")
         with cwd(self.root):
             native.merge_windows()
             native.verify_windows()
             self.assertEqual(native.WINDOWS_BINARY.read_bytes(), b"fresh binary")
+            for name in native.WINDOWS_NAMES[1:]:
+                self.assertEqual((native.BUNDLE / "Contents/Windows64" / name).read_bytes(),
+                                 b"signed runtime")
+                self.assertTrue(native.generated(str(native.BUNDLE / "Contents/Windows64" / name)))
             native.WINDOWS_BINARY.write_bytes(b"late substitution")
             with self.assertRaisesRegex(ValueError, "differs"):
                 native.verify_windows()
@@ -103,12 +121,17 @@ class NativePreparationTests(Fixture):
             self.write(native.BUNDLE / "Contents/Windows64" / name, b"fresh")
         binary = self.root / native.WINDOWS_BINARY
         binary.write_bytes(b"previous")
+        originals = self.signed_originals(b"fresh")
         with cwd(self.root):
-            native.DOWNLOADS[-1].write_bytes(b"changed runtime")
+            (originals / native.WINDOWS_NAMES[-1]).write_bytes(b"changed runtime")
             with self.assertRaisesRegex(ValueError, "Runtime DLL differs"):
                 native.merge_windows()
             self.assertEqual(binary.read_bytes(), b"previous")
-            native.DOWNLOADS[-1].write_bytes(b"fresh")
+            (originals / native.WINDOWS_NAMES[-1]).unlink()
+            with self.assertRaisesRegex(ValueError, "Runtime DLL differs"):
+                native.merge_windows()
+            self.assertEqual(binary.read_bytes(), b"previous")
+            (originals / native.WINDOWS_NAMES[-1]).write_bytes(b"fresh")
             native.DOWNLOADS[0].unlink()
             native.DOWNLOADS[0].symlink_to(self.root / native.DOWNLOADS[1])
             with self.assertRaisesRegex(ValueError, "symlink"):

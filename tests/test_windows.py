@@ -76,7 +76,8 @@ class WindowsTests(Fixture):
             "PATH": str(self.tools), "HOME": str(self.root),
             "SystemRoot": str(self.root / "system"), "WINDOWS_LOG": str(self.log),
             "PRODUCT_NAME": "RTF2TEXT", "RUNTIME_DLLS": " ".join(DLLS),
-            "BASE_DIR": "RTF2TEXT.4dbase", "GITHUB_SHA": "a" * 40,
+            "BASE_DIR": "RTF2TEXT.4dbase", "GITHUB_SHA": "a" * 40, "GITHUB_REF": "refs/heads/main",
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
             "GH_TOKEN": "offline-only", "GITHUB_REPOSITORY": "miyako/4d-plugin-RTF2TEXT",
             "PYTHONDONTWRITEBYTECODE": "1", "POWERSHELL_TELEMETRY_OPTOUT": "1",
             "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
@@ -302,16 +303,20 @@ class WindowsTests(Fixture):
                     if fresh:
                         self.file(OUTPUT, b"" if empty else b"fresh workflow plugin")
                     continue
-                self.assertEqual(step.get("shell", "pwsh"), "pwsh")
+                self.assertIn(step.get("shell", "pwsh"), ("bash", "pwsh"))
                 if cleanup_failure and "-Phase prepare" in script:
                     script = "function Remove-Item { throw 'offline denied' }\n" + script
-                result = self.powershell(script, success=None)
+                result = (subprocess.run(
+                    ["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                    cwd=self.checkout, env=self.env, text=True, capture_output=True, timeout=30)
+                    if step.get("shell") == "bash" else self.powershell(script, success=None))
                 if result.returncode:
                     return False, build_seen, upload_seen, result
             elif step.get("uses", "").startswith("actions/upload-artifact@"):
                 upload_seen = True
                 self.assertTrue(build_seen)
-                self.assertEqual(step["with"]["path"].rstrip("/"), "winbin")
+                self.assertEqual(step["with"]["path"].split(),
+                                 ["winbin/RTF2TEXT.4DX", *("winbin/" + name for name in sorted(DLLS))])
                 self.assertEqual(step["with"]["if-no-files-found"], "error")
         return True, build_seen, upload_seen, None
 
